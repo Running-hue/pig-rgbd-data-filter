@@ -1,2 +1,10 @@
 __pycache__/
 review_state/
+*.py[cod]
+.DS_Store
+Thumbs.db
+Desktop.ini
+.venv/
+venv/
+outputs/
+*.log

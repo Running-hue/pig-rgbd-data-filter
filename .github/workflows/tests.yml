@@ -1,0 +1,36 @@
+name: Cross-platform checks
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ['3.9', '3.13']
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test review and export behavior
+        run: python -B -m unittest discover -s tests -v
+      - name: Check portable entry point
+        run: python -B start.py --help
+      - name: Check Windows launcher
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: start.bat --help
+      - name: Check Unix launcher
+        if: runner.os != 'Windows'
+        run: sh start.sh --help
+      - name: Check browser script syntax
+        run: node --check static/app.js
