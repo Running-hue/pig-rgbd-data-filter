@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>牧视 · 数据筛选工作台</title><link rel="stylesheet" href="/style.css?v=20261113-4"><script defer src="/app.js?v=20261113-4"></script></head>
+<body>
+<header><div class="brand"><span class="brand-icon">牧</span><strong>牧视 <span>数据筛选工作台</span></strong></div><div class="dataset-toolbar"><button id="chooseSource">📂 选择数据目录</button><span id="sourcePath" title="当前原始目录">尚未选择</span></div><div class="head-end"><span id="saveState" role="status">正在读取…</span><button id="exportOpen" class="primary">导出结果 ↗</button></div></header>
+<div id="error" role="alert" hidden></div>
+<div class="layout">
+<aside><div class="section-label">数据集概览 <span>源文件只读</span></div><div id="sensorSummary"></div><div id="stats"></div><div class="progress"><i id="progressBar"></i></div><p class="muted" id="progressText"></p>
+<label class="field">查找猪编号<input id="search" type="search" placeholder="例如 1816" autocomplete="off"></label>
+<div class="filters"><label class="field">相机<select id="sensor"><option value="">全部相机</option></select></label><label class="field">状态<select id="status"><option value="">全部状态</option><option value="pending">未审</option><option value="keep">保留</option><option value="reject">淘汰</option><option value="unsure">待定</option></select></label></div>
+<div class="list-heading"><b>猪只列表</b><span id="groupCount"></span></div><div id="groups"></div>
+<div class="source-info"><b>导出到</b><button id="chooseOutput" title="选择导出目录">更改</button><span id="outputPath"></span></div></aside>
+<main><div class="workspace-heading"><div><h1 id="pigTitle">选择数据目录开始筛选</h1><p id="groupMeta" class="muted"></p></div><div class="group-nav"><button id="prevGroup">← 上一头</button><button id="nextGroup">下一头 →</button></div></div>
+<div class="gallery-heading"><span>同猪待筛选拍摄 <small>同耳号优先非强制；仅无正常拍摄时显示强制</small></span><div class="segmented" id="viewModes"><button data-mode="color" class="active">彩色</button><button data-mode="depth">深度</button><button data-mode="infrared">红外</button></div></div>
+<div id="gallery"></div>
+<div id="empty" hidden>没有符合条件的拍摄，请选择数据目录或调整筛选条件。</div>
+<section id="detail" hidden><div class="inspection"><div class="detail-heading"><div><h2 id="captureTitle"></h2><div id="badges"></div></div><span id="captureIndex" class="muted"></span></div>
+<div class="image-area"><div id="comparison" hidden><div class="compare-heading"><b>当前 / 参考 · <span id="compareMode">彩色图</span></b><button id="clearRef">取消参考</button></div><div class="comparison-grid"><figure><img id="compareCurrent" alt="当前拍摄"><figcaption>当前拍摄</figcaption></figure><figure><img id="compareRef" alt="参考拍摄"><figcaption id="refCaption"></figcaption></figure></div></div><div class="previews" id="previews"></div></div>
+<div class="machine-bar"><div id="machineInfo"></div><button id="machineDetails">设备信息</button></div><div class="preview-note">点击图片放大、旋转 · 深度为独立预览 · 设备指标仅供参考</div></div></section>
+<section id="decisionPanel" class="decision-area" aria-label="人工筛选操作" hidden><div class="decision-top"><b>人工筛选</b><span id="currentStatus"></span></div><div class="decisions"><button data-decision="keep" class="keep">✓ 保留 <kbd>1</kbd></button><button data-decision="reject" class="reject">× 淘汰 <kbd>2</kbd></button><button data-decision="unsure" class="unsure">? 待定 <kbd>3</kbd></button><button data-decision="pending">重置未审</button></div>
+<div class="reasons-heading">问题标签 <span>淘汰需选原因或填写备注</span></div><div id="reasons"></div><label class="field note">备注<textarea id="note" rows="2" placeholder="记录拍摄问题，或与其他样本的比较…"></textarea></label><div class="decision-bottom"><label class="checkline"><input id="autoNext" type="checkbox" checked>判定后下一张</label><button id="saveNote">保存备注</button></div><div class="shortcut-note">← → 切换拍摄 · 1 / 2 / 3 判定 · 自动保存</div></section>
+</main></div>
+<dialog id="directoryDialog"><div class="modal-head"><h2 id="directoryTitle">选择数据目录</h2><button id="directoryClose">关闭</button></div><p id="directoryHelp">选择包含相机数据的目录，强制拍摄子目录也会自动扫描。</p><div class="directory-address"><button id="directoryUp">上一级</button><button id="directoryHome">主目录</button><input id="directoryPath" aria-label="文件夹完整路径" placeholder="输入完整路径，按回车进入"><button id="directoryGo">进入</button></div><div id="directoryList" role="list" aria-label="子文件夹"></div><div id="directoryError" role="alert"></div><div class="directory-footer"><span id="directorySelected"></span><button id="directoryUse" class="primary">使用此目录</button></div></dialog>
+<dialog id="machineDialog"><div class="modal-head"><h2>设备记录与文件信息</h2><button id="machineClose">关闭</button></div><div id="machineBody"></div></dialog>
+<dialog id="zoom"><div class="modal-head"><b id="zoomTitle"></b><div><button id="rotateLeft">↶ 旋转</button><button id="rotateRight">旋转 ↷</button><button id="zoomClose">关闭 Esc</button></div></div><div class="zoom-stage"><img id="zoomImg" alt="放大预览"></div></dialog>
+<dialog id="exportDialog"><div class="modal-head"><h2>导出筛选结果</h2><button id="exportClose">关闭</button></div><p>每次导出生成独立快照，完整保留相机、forced 分类、猪编号及拍摄时间等原始层级。</p><div id="exportSummary"></div><div class="export-location"><p class="path" id="exportPath"></p><button id="exportChooseOutput">选择导出目录</button></div><label class="checkline"><input id="copyRejected" type="checkbox">同时复制淘汰拍摄的完整文件（另放 rejected/）</label><p class="muted">导出全部保留文件、筛选清单、淘汰原因和历史；未审与待定不进入保留数据集。</p><div id="exportProgress" role="status"></div><div class="export-actions"><button id="exportStart" class="primary">开始导出</button></div></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>
