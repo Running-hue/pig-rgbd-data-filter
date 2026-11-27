@@ -12,6 +12,8 @@ from pathlib import Path
 import secrets
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -159,6 +161,7 @@ class Review:
         self.export_lock = threading.Lock()
         self.job = None
         self.token = secrets.token_urlsafe(32)
+        self.custom_reasons = []
         with self.connect() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -192,7 +195,8 @@ class Review:
             'decision': decisions.get(cid, {'status': 'pending', 'reasons': [], 'note': '', 'updated_at': None})
         } for cid, c in self.captures.items()]
         return {'source': str(self.source), 'output': str(self.output), 'state': str(self.state),
-                'captures': captures, 'reasons': REASONS, 'token': self.token,
+                'captures': captures, 'reasons': REASONS + self.custom_reasons,
+                'custom_reasons': self.custom_reasons[:], 'token': self.token,
                 'sensors': sensor_summary(captures),
                 'deduplication': {
                     'rule': 'same_camera_and_pig_normal_preferred',
@@ -205,23 +209,53 @@ class Review:
         if cid not in self.captures or status not in STATUSES:
             raise ValueError('无效拍摄记录或筛选状态')
         reasons, note = body.get('reasons', []), body.get('note', '')
-        if not isinstance(reasons, list) or any(r not in REASONS for r in reasons):
+        if not isinstance(reasons, list) or any(not isinstance(r, str) for r in reasons):
             raise ValueError('无效淘汰原因')
         if not isinstance(note, str) or len(note) > 10000:
             raise ValueError('备注过长或格式错误')
         if status == 'reject' and not reasons and not note.strip():
             raise ValueError('淘汰时请至少选择一项原因或填写备注')
-        after = {'status': status, 'reasons': list(dict.fromkeys(reasons)), 'note': note, 'updated_at': now()}
         with self.lock, self.connect() as db:
             row = db.execute('SELECT * FROM decisions WHERE id=?', (cid,)).fetchone()
             before = dict(row) if row else {'status': 'pending', 'reasons': [], 'note': ''}
             if row:
                 before['reasons'] = json.loads(before['reasons'])
+            # A removed common reason remains valid only on captures that already saved it.
+            allowed = REASONS + self.custom_reasons + before['reasons']
+            if any(r not in allowed for r in reasons):
+                raise ValueError('无效淘汰原因，请刷新页面后选择')
+            after = {'status': status, 'reasons': list(dict.fromkeys(reasons)), 'note': note, 'updated_at': now()}
             db.execute('INSERT OR REPLACE INTO decisions VALUES (?,?,?,?,?)',
                        (cid, status, json.dumps(after['reasons'], ensure_ascii=False), note, after['updated_at']))
             db.execute('INSERT INTO events (at,id,before_json,after_json) VALUES (?,?,?,?)',
                        (after['updated_at'], cid, json.dumps(before, ensure_ascii=False), json.dumps(after, ensure_ascii=False)))
         return after
+
+    def reset_pig(self, body):
+        pig_id = body.get('pig_id')
+        if not isinstance(pig_id, str) or not pig_id.strip():
+            raise ValueError('无效猪编号')
+        ids = [cid for cid, c in self.all_captures.items() if c['pig_id'] == pig_id]
+        if not ids:
+            raise ValueError('未找到该猪的拍摄记录')
+        decisions = {}
+        with self.lock, self.connect() as db:
+            timestamp = now()
+            for cid in ids:
+                row = db.execute('SELECT * FROM decisions WHERE id=?', (cid,)).fetchone()
+                before = dict(row) if row else {'status': 'pending', 'reasons': [], 'note': ''}
+                if row:
+                    before['reasons'] = json.loads(before['reasons'])
+                after = {'status': 'pending', 'reasons': before['reasons'],
+                         'note': before['note'], 'updated_at': timestamp}
+                db.execute('INSERT OR REPLACE INTO decisions VALUES (?,?,?,?,?)',
+                           (cid, 'pending', json.dumps(after['reasons'], ensure_ascii=False),
+                            after['note'], timestamp))
+                db.execute('INSERT INTO events (at,id,before_json,after_json) VALUES (?,?,?,?)',
+                           (timestamp, cid, json.dumps(before, ensure_ascii=False),
+                            json.dumps(after, ensure_ascii=False)))
+                decisions[cid] = after
+        return {'pig_id': pig_id, 'count': len(decisions), 'decisions': decisions}
 
     def media_path(self, cid, kind):
         if cid not in self.captures or kind not in MEDIA:
@@ -231,7 +265,7 @@ class Review:
             raise ValueError('图片不存在或路径异常')
         return p
 
-    def start_export(self, rejected):
+    def start_export(self, rejected=False, options=None):
         if not isinstance(rejected, bool):
             raise ValueError('无效导出选项')
         if not self.export_lock.acquire(blocking=False):
@@ -245,12 +279,54 @@ class Review:
                 for e in events:
                     e['before'] = json.loads(e.pop('before_json'))
                     e['after'] = json.loads(e.pop('after_json'))
-            active = set(self.captures)
-            if not any(cid in active and d['status'] in {'keep', 'reject'} for cid, d in snapshot.items()):
+            config = None
+            if options is not None and any(k in options for k in ('scope', 'statuses', 'capture_ids', 'pig_ids', 'folder_name')):
+                statuses = options.get('statuses', ['keep'])
+                if not isinstance(statuses, list) or not statuses or any(s not in ('keep', 'reject', 'unsure') for s in statuses):
+                    raise ValueError('请至少勾选一种有效筛选状态')
+                scope = options.get('scope', 'all')
+                if scope not in ('current', 'checked', 'all'):
+                    raise ValueError('无效导出范围')
+                if scope == 'checked' and 'pig_ids' in options:
+                    pigs = options['pig_ids']
+                    known_pigs = {c['pig_id'] for c in self.captures.values()}
+                    if (not isinstance(pigs, list) or not pigs or
+                            any(not isinstance(pig, str) or pig not in known_pigs for pig in pigs)):
+                        raise ValueError('导出范围为空或包含无效猪编号，请重新勾选猪只')
+                    selected_pigs = set(pigs)
+                    ids = [cid for cid, c in self.captures.items() if c['pig_id'] in selected_pigs]
+                else:
+                    ids = list(self.captures) if scope == 'all' else options.get('capture_ids')
+                if (not isinstance(ids, list) or not ids or
+                        any(not isinstance(cid, str) or cid not in self.captures for cid in ids)):
+                    raise ValueError('导出范围为空或包含无效拍摄，请先勾选猪只')
+                ids = list(dict.fromkeys(ids))
+                if scope == 'current' and len(ids) != 1:
+                    raise ValueError('当前拍摄范围只能包含一条拍摄')
+                label = options.get('folder_name', '')
+                if not isinstance(label, str):
+                    raise ValueError('结果文件夹名必须为文本')
+                label = label.strip() or datetime.now().strftime('筛选_%Y%m%d_%H%M%S_') + secrets.token_hex(3)
+                if (len(label) > 100 or label in ('.', '..') or label.endswith(('.', ' ')) or
+                        any(ch in '<>:"/\\|?*' or ord(ch) < 32 for ch in label) or
+                        label.split('.')[0].upper() in {'CON', 'PRN', 'AUX', 'NUL'} |
+                        {f'{prefix}{i}' for prefix in ('COM', 'LPT') for i in range(1, 10)}):
+                    raise ValueError('结果文件夹名无效，请勿包含路径或特殊字符')
+                target = self.output / label
+                if target.exists() or target.is_symlink():
+                    raise ValueError('同名结果文件夹已存在，请更换名称，已有结果不会覆盖')
+                export_ids = [cid for cid in ids if snapshot.get(cid, {}).get('status', 'pending') in statuses]
+                if not export_ids:
+                    raise ValueError('该范围内没有符合所选状态的拍摄，请调整勾选或筛选状态')
+                config = {'scope': scope, 'statuses': list(dict.fromkeys(statuses)), 'capture_ids': export_ids,
+                          'range_count': len(ids), 'folder_name': label}
+                chosen = set(export_ids)
+                events = [e for e in events if e['id'] in chosen]
+            elif not any(cid in self.captures and d['status'] in {'keep', 'reject'} for cid, d in snapshot.items()):
                 raise ValueError('请先保留或淘汰至少一次拍摄')
             with self.lock:
                 self.job = {'status': 'running', 'done': 0, 'total': 0, 'current': '准备导出', 'path': None}
-            threading.Thread(target=self._export, args=(snapshot, events, rejected), daemon=True).start()
+            threading.Thread(target=self._export, args=(snapshot, events, rejected, config), daemon=True).start()
             return self.get_job()
         except Exception:
             self.export_lock.release()
@@ -260,23 +336,28 @@ class Review:
         with self.lock:
             return dict(self.job) if self.job else None
 
-    def _export(self, snapshot, events, rejected):
+    def _export(self, snapshot, events, rejected, config=None):
         staging = None
         try:
             self.output.mkdir(parents=True, exist_ok=True)
-            label = datetime.now().strftime('筛选_%Y%m%d_%H%M%S_') + secrets.token_hex(3)
-            staging = self.output / ('.' + label + '.inprogress')
-            staging.mkdir()
+            label = config['folder_name'] if config else datetime.now().strftime('筛选_%Y%m%d_%H%M%S_') + secrets.token_hex(3)
             final = self.output / label
+            if final.exists() or final.is_symlink():
+                raise ValueError('同名结果文件夹已存在，请更换名称')
+            staging = self.output / ('.' + label + '.' + secrets.token_hex(3) + '.inprogress')
+            staging.mkdir()
+            export_ids = set(config['capture_ids']) if config else None
             rows, copies = [], []
             for cid, c in self.all_captures.items():
+                if export_ids is not None and cid not in export_ids:
+                    continue
                 d = snapshot.get(cid, {'status': 'pending', 'reasons': [], 'note': '', 'updated_at': None})
                 if c['auto_excluded'] is not None:
                     d = {'status': 'auto_skipped', 'reasons': [c['auto_excluded']], 'note': '', 'updated_at': None}
                 row = {k: v for k, v in c.items() if k != 'files'} | {'decision': d, 'exported_files': []}
                 rows.append(row)
-                if c['auto_excluded'] is None and (d['status'] == 'keep' or (rejected and d['status'] == 'reject')):
-                    bucket = 'selected' if d['status'] == 'keep' else 'rejected'
+                if c['auto_excluded'] is None and (config is not None or d['status'] == 'keep' or (rejected and d['status'] == 'reject')):
+                    bucket = {'keep': 'selected', 'reject': 'rejected', 'unsure': 'unsure'}[d['status']]
                     copies.append((cid, c, row, bucket))
             total = sum(len(c['files']) for _, c, _, _ in copies)
             with self.lock:
@@ -314,19 +395,23 @@ class Review:
                     raise ValueError(f'复制时原拍摄目录发生变化：{cid}')
             counts = {s: sum(r['decision']['status'] == s for r in rows) for s in STATUSES | {'auto_skipped'}}
             manifest = {'schema_version': 1, 'exported_at': now(), 'source': str(self.source),
-                        'counts': counts, 'rejected_files_copied': rejected,
+                        'counts': counts, 'rejected_files_copied': 'reject' in config['statuses'] if config else rejected,
                         'unit': 'entire_capture_folder', 'captures': rows, 'history': events}
+            if config:
+                manifest['export_options'] = config
             (staging / 'review_manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
             write_csv(staging / '全部筛选记录.csv', rows)
             write_csv(staging / '淘汰记录.csv', [r for r in rows if r['decision']['status'] == 'reject'])
             (staging / '筛选报告.html').write_text(report_html(manifest), encoding='utf-8')
             (staging / '说明.txt').write_text(
                 'selected/：保留的完整拍摄，目录层级及原文件内容保持不变。\n'
-                'rejected/：仅勾选复制淘汰拍摄时生成。\n'
-                'CSV、JSON、HTML：全部筛选状态、淘汰原因、原始相对路径和操作历史。\n'
+                'rejected/：勾选淘汰状态时生成；unsure/：勾选待定状态时生成。\n'
+                'CSV、JSON、HTML：本次导出范围与状态内的记录、原因、原始相对路径和操作历史。\n'
                 'pending=未审，unsure=待定，keep=保留，reject=淘汰。未审、待定不会进入 selected。\n'
                 '每次导出均为独立快照；修改筛选结论后请重新导出，并使用最新结果。\n'
                 '导出图片不叠加文字、不压缩，PNG/NPY/JSON/标定等整组保留；隐藏系统文件不复制。\n', encoding='utf-8')
+            if final.exists() or final.is_symlink():
+                raise ValueError('同名结果文件夹已存在，请更换名称')
             staging.rename(final)
             with self.lock:
                 self.job.update(status='complete', path=str(final), counts=counts, current='导出完成')
@@ -391,7 +476,13 @@ class Workspace:
             except (OSError, ValueError):
                 pass
         self.token = secrets.token_urlsafe(32)
+        saved_reasons = self.settings.get('custom_reasons', [])
+        self.custom_reasons = list(dict.fromkeys(
+            r.strip() for r in saved_reasons
+            if isinstance(r, str) and 0 < len(r.strip()) <= 100 and r.strip() not in REASONS
+        ))[:200] if isinstance(saved_reasons, list) else []
         self.dataset_id = ''
+        self.picker_lock = threading.Lock()
         self.lock = threading.RLock()
         self.review = None
         self.startup_warning = None
@@ -420,8 +511,45 @@ class Workspace:
             result = self.review.data() if self.review else {
                 'source': None, 'output': str(self.default_output), 'state': str(self.state),
                 'captures': [], 'reasons': REASONS, 'sensors': []}
-            result.update(token=self.token, dataset_id=self.dataset_id, startup_warning=self.startup_warning)
+            result.update(token=self.token, dataset_id=self.dataset_id, startup_warning=self.startup_warning,
+                          reasons=REASONS + self.custom_reasons, custom_reasons=self.custom_reasons[:])
             return result
+
+    def add_reason(self, reason):
+        if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 100:
+            raise ValueError('请输入 1–100 字的自定义原因')
+        reason = reason.strip()
+        with self.lock:
+            created = reason not in REASONS + self.custom_reasons
+            if created:
+                if len(self.custom_reasons) >= 200:
+                    raise ValueError('自定义原因已达到 200 项上限')
+                updated = self.custom_reasons + [reason]
+                self.settings['custom_reasons'] = updated
+                self.save_settings()
+                self.custom_reasons = updated
+                if self.review:
+                    self.review.custom_reasons = updated
+            return {'reason': reason, 'created': created, 'reasons': REASONS + self.custom_reasons,
+                    'custom_reasons': self.custom_reasons[:]}
+
+    def delete_reason(self, reason):
+        if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 100:
+            raise ValueError('无效自定义原因')
+        reason = reason.strip()
+        if reason in REASONS:
+            raise ValueError('系统预设原因不可删除')
+        with self.lock:
+            deleted = reason in self.custom_reasons
+            if deleted:
+                updated = [r for r in self.custom_reasons if r != reason]
+                self.settings['custom_reasons'] = updated
+                self.save_settings()
+                self.custom_reasons = updated
+                if self.review:
+                    self.review.custom_reasons = updated
+            return {'deleted': deleted, 'reasons': REASONS + self.custom_reasons,
+                    'custom_reasons': self.custom_reasons[:]}
 
     def require_review(self):
         if self.review is None:
@@ -446,6 +574,7 @@ class Workspace:
             validate_locations(source, self.state, output)
             review = Review(source, state, output)
             review.token = self.token
+            review.custom_reasons = self.custom_reasons
             self.settings['last_source'] = str(source)
             self.save_settings()
             self.review = review
@@ -467,7 +596,39 @@ class Workspace:
             review.output = output
             return self.data()
 
+    def pick_directory(self, mode, initial=None):
+        if mode not in ('source', 'output'):
+            raise ValueError('无效目录选择类型')
+        if initial is not None and not isinstance(initial, str):
+            raise ValueError('目录路径必须为文本')
+        if not self.picker_lock.acquire(blocking=False):
+            raise ValueError('文件夹选择窗口已打开，请先完成或取消选择')
+        try:
+            with self.lock:
+                default = self.review.source if mode == 'source' and self.review else self.default_output if mode == 'output' else Path.home()
+                if mode == 'output' and self.review:
+                    default = self.review.output
+            folder = Path(initial or default).expanduser().resolve()
+            while not folder.is_dir() and folder.parent != folder:
+                folder = folder.parent
+            title = '选择数据目录' if mode == 'source' else '选择导出目录'
+            result = subprocess.run([sys.executable, str(APP_DIR / 'folder_picker.py'), '--initial', str(folder), '--title', title],
+                                    capture_output=True, text=True, encoding='utf-8',
+                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            if result.returncode:
+                raise ValueError('无法打开系统文件夹选择窗口，请确认当前 Python 可使用 tkinter（Tk）')
+            try:
+                selected = json.loads(result.stdout)
+            except (ValueError, TypeError) as e:
+                raise ValueError('系统文件夹选择未返回有效结果') from e
+            if selected is not None and (not isinstance(selected, str) or not Path(selected).is_dir()):
+                raise ValueError('请选择有效文件夹')
+            return {'path': str(Path(selected).resolve()) if selected else None}
+        finally:
+            self.picker_lock.release()
+
     def directories(self, path=None):
+        # Compatibility for older clients; current UI uses the native folder picker.
         if path is not None and not isinstance(path, str):
             raise ValueError('目录路径必须为文本')
         folder = Path(path or Path.home()).expanduser().resolve()
@@ -484,6 +645,7 @@ class Workspace:
                 continue
         return {'path': str(folder), 'parent': str(folder.parent), 'home': str(Path.home()),
                 'directories': sorted(entries, key=lambda e: natural(e['name']))}
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -551,6 +713,11 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if not isinstance(body, dict):
                 raise ValueError('请求格式无效')
+            if self.path == '/api/pick-directory':
+                with workspace.lock:
+                    if self.headers.get('X-Dataset-Id', '') != workspace.dataset_id:
+                        raise ValueError('数据目录已切换，请刷新页面')
+                return self.send(workspace.pick_directory(body.get('mode'), body.get('path')))
             # Keep dataset changes and capture mutations serialized; old tabs cannot alter a new dataset.
             with workspace.lock:
                 if self.headers.get('X-Dataset-Id', '') != workspace.dataset_id:
@@ -565,10 +732,16 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(body.get('path'), str) or not body['path'].strip():
                         raise ValueError('请选择导出目录')
                     return self.send(workspace.set_output(body['path']))
+                if self.path == '/api/reasons':
+                    return self.send(workspace.add_reason(body.get('reason')))
+                if self.path == '/api/reasons/delete':
+                    return self.send(workspace.delete_reason(body.get('reason')))
                 if self.path == '/api/decision':
                     return self.send(self.review.decide(body))
+                if self.path == '/api/reset-pig':
+                    return self.send(self.review.reset_pig(body))
                 if self.path == '/api/export':
-                    return self.send(self.review.start_export(body.get('copy_rejected', False)))
+                    return self.send(self.review.start_export(body.get('copy_rejected', False), body))
             self.send({'error': '接口不存在'}, 404)
         except (ValueError, OSError, sqlite3.Error) as e:
             self.send({'error': str(e)}, 400)

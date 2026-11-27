@@ -47,6 +47,8 @@ class ReviewTests(unittest.TestCase):
         self.review = Review(self.source, self.state, self.output)
 
     def tearDown(self):
+        import gc
+        gc.collect()  # Release SQLite connection cycles before deleting files on Windows.
         self.tmp.cleanup()
 
     def wait_job(self):
@@ -92,6 +94,94 @@ class ReviewTests(unittest.TestCase):
         self.assertFalse((Path(second_job['path']) / 'selected' / first).exists())
         self.assertTrue((Path(second_job['path']) / 'selected' / second).exists())
 
+    def test_reset_pig_covers_all_cameras_and_hidden_records(self):
+        ids = [cid for cid, c in self.review.captures.items() if c['pig_id'] == '1']
+        other = next(cid for cid, c in self.review.captures.items() if c['pig_id'] == '2')
+        old_reason = '已移除的自定义原因'
+        self.review.custom_reasons = [old_reason]
+        self.review.decide({'id': ids[0], 'status': 'reject', 'reasons': [old_reason], 'note': '保留旧备注'})
+        self.review.decide({'id': ids[1], 'status': 'keep', 'note': '强制拍摄备注'})
+        self.review.decide({'id': other, 'status': 'keep', 'note': '其他猪不受影响'})
+        make_capture(self.source / '双目' / 'pig_1' / 'normal', '1')
+        review = Review(self.source, self.state, self.output)
+        normal = next(cid for cid in review.captures if cid.endswith('/normal'))
+        review.decide({'id': normal, 'status': 'unsure', 'note': '普通拍摄备注'})
+        self.assertNotIn(ids[1], review.captures)
+        before = review.decisions()
+        source_before = {p: p.read_bytes() for p in self.source.rglob('*') if p.is_file()}
+        with review.connect() as db:
+            events_before = db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+        result = review.reset_pig({'pig_id': '1'})
+        self.assertEqual(result['count'], 3)
+        self.assertEqual(set(result['decisions']), set(ids + [normal]))
+        after = review.decisions()
+        for cid in ids + [normal]:
+            self.assertEqual(after[cid]['status'], 'pending')
+            self.assertEqual(after[cid]['reasons'], before[cid]['reasons'])
+            self.assertEqual(after[cid]['note'], before[cid]['note'])
+        self.assertEqual(after[other], before[other])
+        with review.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM events').fetchone()[0], events_before + 3)
+            events = db.execute('SELECT before_json, after_json FROM events ORDER BY sequence DESC LIMIT 3').fetchall()
+        self.assertEqual({json.loads(e['before_json'])['status'] for e in events}, {'keep', 'reject', 'unsure'})
+        self.assertTrue(all(json.loads(e['after_json'])['status'] == 'pending' for e in events))
+        self.assertEqual(Review(self.source, self.state, self.output).decisions(), after)
+        self.assertEqual({p: p.read_bytes() for p in source_before}, source_before)
+
+    def test_reset_pig_validates_identity_and_rolls_back_on_failure(self):
+        import sqlite3
+        for cid in self.review.captures:
+            self.review.decide({'id': cid, 'status': 'keep'})
+        before = self.review.decisions()
+        for pig in [None, '', '   ', 1, [], {}, 'missing']:
+            with self.subTest(pig=pig), self.assertRaises(ValueError):
+                self.review.reset_pig({'pig_id': pig})
+        ids = [cid for cid, c in self.review.captures.items() if c['pig_id'] == '1']
+        with self.review.connect() as db:
+            event_count = db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+            blocked = ids[-1].replace("'", "''")
+            db.execute(f"CREATE TRIGGER block_reset BEFORE INSERT ON decisions WHEN NEW.id='{blocked}' "
+                       "AND NEW.status='pending' BEGIN SELECT RAISE(ABORT, 'simulated reset failure'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.review.reset_pig({'pig_id': '1'})
+        self.assertEqual(self.review.decisions(), before)
+        with self.review.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM events').fetchone()[0], event_count)
+
+    def test_reset_pig_api_auth_and_persistence(self):
+        from urllib.request import Request
+        from urllib.error import HTTPError
+        workspace = Workspace(self.base / 'reset-api', self.output, self.source)
+        cid = next(cid for cid, c in workspace.review.captures.items() if c['pig_id'] == '1')
+        workspace.review.decide({'id': cid, 'status': 'keep', 'note': '保留备注'})
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server.workspace = workspace
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        def post(pig='1', token=None, dataset=None):
+            request = Request(f'http://127.0.0.1:{server.server_port}/api/reset-pig',
+                              json.dumps({'pig_id': pig}).encode(),
+                              {'Content-Type': 'application/json',
+                               'X-Review-Token': workspace.token if token is None else token,
+                               'X-Dataset-Id': workspace.dataset_id if dataset is None else dataset})
+            with urlopen(request, timeout=3) as response:
+                return json.load(response)
+        try:
+            for token, dataset, code in [('wrong', None, 403), (None, 'stale-dataset', 400)]:
+                with self.assertRaises(HTTPError) as error:
+                    post(token=token, dataset=dataset)
+                self.assertEqual(error.exception.code, code); error.exception.close()
+            self.assertEqual(workspace.review.decisions()[cid]['status'], 'keep')
+            with self.assertRaises(HTTPError) as error:
+                post('missing')
+            self.assertEqual(error.exception.code, 400); error.exception.close()
+            result = post()
+            self.assertEqual(result['count'], 2)
+            self.assertEqual(result['decisions'][cid]['note'], '保留备注')
+            self.assertTrue(all(d['status'] == 'pending' for d in result['decisions'].values()))
+            self.assertEqual(Workspace(self.base / 'reset-api', self.output).review.decisions()[cid]['status'], 'pending')
+        finally:
+            server.shutdown(); server.server_close(); thread.join(timeout=3)
+
     def test_web_endpoints_are_local(self):
         try: server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         except PermissionError as e: self.skipTest(f'当前沙箱不允许监听本机端口：{e}')
@@ -103,7 +193,7 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(len(data['captures']), 3); self.assertEqual(data['token'], server.workspace.token)
             image = urlopen(url + '/api/image?id=' + next(iter(self.review.captures)) + '&kind=color&dataset='+data['dataset_id'], timeout=3).read()
             self.assertTrue(image.startswith(b'png-color.png'))
-            page = urlopen(url + '/', timeout=3).read(); self.assertIn('数据筛选工作台'.encode(), page)
+            page = urlopen(url + '/', timeout=3).read(); self.assertIn('图片筛选平台'.encode(), page)
         finally: server.shutdown(); server.server_close()
 
     def test_nested_forced_counts_and_fallback_identity(self):
@@ -142,6 +232,129 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError): w.set_output(str(self.source))
         with self.assertRaises(ValueError): w.open_source(str(self.base / 'does-not-exist'))
         self.assertEqual(w.review.source, self.source)
+
+    def test_custom_reasons_persist_across_restart_and_datasets(self):
+        sessions = self.base / 'custom-sessions'
+        w = Workspace(sessions, self.output, self.source)
+        result = w.add_reason('  猪背有水，深度反光明显  ')
+        reason = result['reason']
+        self.assertTrue(result['created'])
+        self.assertEqual(reason, '猪背有水，深度反光明显')
+        self.assertFalse(w.add_reason(reason)['created'])
+        self.assertFalse(w.add_reason('曝光异常')['created'])
+        self.assertEqual(w.data()['custom_reasons'], [reason])
+        cid = next(iter(w.review.captures))
+        w.review.decide({'id': cid, 'status': 'reject', 'reasons': [reason], 'note': '备注保留'})
+        restored = Workspace(sessions, self.output)
+        self.assertIn(reason, restored.data()['reasons'])
+        self.assertEqual(restored.review.decisions()[cid]['reasons'], [reason])
+        restored.review.decide({'id': cid, 'status': 'reject', 'reasons': [reason], 'note': ''})
+        other = self.base / 'custom-other'; make_source(other)
+        restored.open_source(str(other))
+        self.assertEqual(restored.data()['custom_reasons'], [reason])
+        other_id = next(iter(restored.review.captures))
+        restored.review.decide({'id': other_id, 'status': 'reject', 'reasons': [reason], 'note': ''})
+        self.assertEqual(restored.review.decisions()[other_id]['reasons'], [reason])
+
+    def test_deleted_reason_preserves_saved_decisions(self):
+        sessions = self.base / 'deleted-reasons'
+        w = Workspace(sessions, self.output, self.source)
+        reason = '误添加或不再常用的原因'
+        w.add_reason(reason)
+        first, second, _ = list(w.review.captures)
+        w.review.decide({'id': first, 'status': 'reject', 'reasons': [reason], 'note': '原备注'})
+        before = w.review.decisions()
+        result = w.delete_reason(reason)
+        self.assertTrue(result['deleted'])
+        self.assertNotIn(reason, result['reasons'])
+        self.assertEqual(w.review.decisions(), before)
+        self.assertFalse(w.delete_reason(reason)['deleted'])
+        for invalid in ['曝光异常', '', None, [], '长' * 101]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                w.delete_reason(invalid)
+        restored = Workspace(sessions, self.output)
+        self.assertNotIn(reason, restored.data()['reasons'])
+        self.assertEqual(restored.review.decisions()[first], before[first])
+        # Editing a saved record must work even though its reason is no longer a common option.
+        saved = restored.review.decide({'id': first, 'status': 'unsure', 'reasons': [reason], 'note': '补充备注'})
+        self.assertEqual(saved['reasons'], [reason])
+        with self.assertRaises(ValueError):
+            restored.review.decide({'id': second, 'status': 'reject', 'reasons': [reason]})
+        self.assertTrue(restored.add_reason(reason)['created'])
+        restored.review.decide({'id': second, 'status': 'reject', 'reasons': [reason]})
+        self.assertEqual(restored.review.decisions()[second]['reasons'], [reason])
+
+    def test_custom_reason_validation(self):
+        w = Workspace(self.base / 'custom-validation', self.output, self.source)
+        for invalid in [None, 42, [], {}, '', '   ', '长' * 101]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                w.add_reason(invalid)
+        self.assertEqual(w.data()['custom_reasons'], [])
+        reason = '长' * 100
+        self.assertTrue(w.add_reason(reason)['created'])
+        cid = next(iter(w.review.captures))
+        with self.assertRaises(ValueError):
+            w.review.decide({'id': cid, 'status': 'reject', 'reasons': ['未注册的标签']})
+        self.assertEqual(w.review.decisions(), {})
+
+    def test_custom_reason_export(self):
+        w = Workspace(self.base / 'custom-export', self.output, self.source)
+        reason = '自定义：<深度异常> & 空洞'
+        w.add_reason(reason)
+        self.review = w.review
+        cid = next(iter(self.review.captures))
+        self.review.decide({'id': cid, 'status': 'reject', 'reasons': [reason], 'note': '保留原备注'})
+        w.delete_reason(reason)
+        self.review.start_export(False)
+        job = self.wait_job(); self.assertEqual(job['status'], 'complete', job)
+        result = Path(job['path'])
+        self.assertIn(reason, (result / '全部筛选记录.csv').read_text(encoding='utf-8-sig'))
+        manifest = json.loads((result / 'review_manifest.json').read_text(encoding='utf-8'))
+        self.assertIn(reason, json.dumps(manifest, ensure_ascii=False))
+        report = (result / '筛选报告.html').read_text(encoding='utf-8')
+        self.assertIn('&lt;深度异常&gt;', report)
+        self.assertNotIn('<深度异常>', report)
+
+    def test_custom_reason_api_auth_and_persistence(self):
+        from urllib.request import Request
+        from urllib.error import HTTPError
+        state = self.base / 'custom-api'
+        workspace = Workspace(state, self.output, self.source)
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server.workspace = workspace
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        url = f'http://127.0.0.1:{server.server_port}'
+        def post(reason, token=None, dataset=None, path='/api/reasons'):
+            request = Request(url + path, json.dumps({'reason': reason}).encode(),
+                              {'Content-Type': 'application/json',
+                               'X-Review-Token': workspace.token if token is None else token,
+                               'X-Dataset-Id': workspace.dataset_id if dataset is None else dataset})
+            with urlopen(request, timeout=3) as response:
+                return json.load(response)
+        try:
+            for token, dataset, status in [('wrong', None, 403), (None, 'stale-dataset', 400)]:
+                with self.assertRaises(HTTPError) as error:
+                    post('不应保存', token, dataset)
+                self.assertEqual(error.exception.code, status)
+                error.exception.close()
+            self.assertEqual(workspace.data()['custom_reasons'], [])
+            with self.assertRaises(HTTPError) as error:
+                post('   ')
+            self.assertEqual(error.exception.code, 400); error.exception.close()
+            self.assertTrue(post(' 背景深度异常 ')['created'])
+            self.assertFalse(post('背景深度异常')['created'])
+            with urlopen(url + '/api/data', timeout=3) as response:
+                self.assertEqual(json.load(response)['custom_reasons'], ['背景深度异常'])
+            self.assertEqual(Workspace(state, self.output).data()['custom_reasons'], ['背景深度异常'])
+            for token, dataset, status in [('wrong', None, 403), (None, 'stale-dataset', 400)]:
+                with self.assertRaises(HTTPError) as error:
+                    post('背景深度异常', token, dataset, '/api/reasons/delete')
+                self.assertEqual(error.exception.code, status); error.exception.close()
+            self.assertTrue(post('背景深度异常', path='/api/reasons/delete')['deleted'])
+            self.assertFalse(post('背景深度异常', path='/api/reasons/delete')['deleted'])
+            self.assertEqual(Workspace(state, self.output).data()['custom_reasons'], [])
+        finally:
+            server.shutdown(); server.server_close(); thread.join(timeout=3)
 
     def test_legacy_progress_is_preserved(self):
         cid = next(iter(self.review.captures))
