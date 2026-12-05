@@ -22,15 +22,20 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Test review and export behavior
-        run: python -B -m unittest discover -s tests -v
+        run: python -B -m unittest discover -s tests/unit -v
       - name: Check portable entry point
         run: python -B start.py --help
       - name: Check Windows launcher
         if: runner.os == 'Windows'
         shell: cmd
-        run: start.bat --help
+        run: launchers\start.bat --help
       - name: Check Unix launcher
         if: runner.os != 'Windows'
-        run: sh start.sh --help
+        run: sh launchers/start.sh --help
       - name: Check browser script syntax
-        run: node --check static/app.js
+        run: node --check frontend/js/app.js
+      - name: Test browser-side behavior
+        run: |
+          node tests/ui/test_export_ui.cjs
+          node tests/ui/test_reason_ui.cjs
+          node tests/ui/test_auto_advance_ui.cjs

@@ -12,7 +12,7 @@ def main():
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8', errors='replace')
     try:
-        from app import main as run
+        from backend.app import main as run
     except ImportError as exc:
         print('Cannot load the application. Use a complete Python installation and keep all project files together.\n' + str(exc), file=sys.stderr)
         return 1

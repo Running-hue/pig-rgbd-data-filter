@@ -1,15 +1,15 @@
 // Regression: deleting a common reason must not re-create its selected label.
-// Run with: node tests/test_reason_ui.cjs
+// Run with: node tests/ui/test_reason_ui.cjs
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const root = path.resolve(__dirname, '..');
+const root = path.resolve(__dirname, '../..');
 const reasons = {innerHTML:''};
 const context = vm.createContext({document:{getElementById(id){
   assert.equal(id, 'reasons'); return reasons;
 }}});
-const source = fs.readFileSync(path.join(root, 'static/app.js'), 'utf8');
+const source = fs.readFileSync(path.join(root, 'frontend/js/app.js'), 'utf8');
 assert.match(source, /init\(\);\s*$/);
 vm.runInContext(source.replace(/init\(\);\s*$/, ''), context);
 const run = code => vm.runInContext(code, context);

@@ -263,14 +263,34 @@ async function changeFilters(){
   if(!groupCaptures().some(c=>c.id===currentId))currentId=groupCaptures()[0]?.id;
   loadDraft();refresh();
 }
+function groupIsComplete(id){
+  const sensor=$('sensor').value;
+  const captures=data.captures.filter(c=>c.pig_id===id&&(!sensor||c.sensor===sensor));
+  return captures.length>0&&captures.every(c=>c.decision.status!=='pending');
+}
+function nextGroupIdAfterCompletion(orderedIds,remainingIds,currentGroup){
+  const currentIndex=orderedIds.indexOf(currentGroup);
+  return remainingIds.find(id=>orderedIds.indexOf(id)>currentIndex)||null;
+}
 async function decide(status){
   if(!await persistDraft())return;
+  const previousGroupId=groupId, orderedIds=groups();
   const list=groupCaptures(), index=list.findIndex(c=>c.id===currentId);
+  const wasComplete=groupIsComplete(previousGroupId);
   if(!await saveDecision(status))return;
-  toast('已'+labels[status]);
-  if($('autoNext').checked&&status!=='pending'&&index<list.length-1){
+  let message='已'+labels[status], switchedGroup=false;
+  if($('autoNext').checked&&status!=='pending'&&!wasComplete&&groupIsComplete(previousGroupId)){
+    const nextGroupId=nextGroupIdAfterCompletion(orderedIds,groups(),previousGroupId);
+    if(nextGroupId){
+      groupId=nextGroupId;referenceId=null;currentId=groupCaptures()[0]?.id;switchedGroup=true;
+      message=`耳标 ${previousGroupId} 已筛选完毕，已切换到耳标 ${nextGroupId}`;
+    }else{
+      message=`已${labels[status]}，耳标 ${previousGroupId} 已筛选完毕`;
+    }
+  }else if($('autoNext').checked&&status!=='pending'&&index<list.length-1){
     currentId=list[index+1].id;
   }
+  toast(message);
   if(!groupCaptures().some(c=>c.id===currentId)){
     const ids=groups();if(!ids.includes(groupId)){groupId=ids[0];referenceId=null;}currentId=groupCaptures()[0]?.id;
   }

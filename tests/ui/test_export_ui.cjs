@@ -1,9 +1,9 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),path=require('node:path');
-const root=path.resolve(__dirname,'..'),html=fs.readFileSync(path.join(root,'static/index.html'),'utf8');
+const root=path.resolve(__dirname,'../..'),html=fs.readFileSync(path.join(root,'frontend/index.html'),'utf8');
 const nodes=new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],{value:'',textContent:'',innerHTML:'',checked:false,disabled:false,querySelector(){return null;}}]));
 let scope='all',statuses=['keep'];const storage=new Map();
 const context=vm.createContext({document:{getElementById:id=>nodes.get(id),querySelector:()=>({value:scope}),querySelectorAll:s=>s==='[data-export-status]:checked'?statuses.map(value=>({value})):[]},localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)}});
-const source=fs.readFileSync(path.join(root,'static/app.js'),'utf8').replace(/init\(\);\s*$/,'');
+const source=fs.readFileSync(path.join(root,'frontend/js/app.js'),'utf8').replace(/init\(\);\s*$/,'');
 vm.runInContext(source,context);const run=code=>vm.runInContext(code,context);
 run(`data={source:'dataset-A',captures:[{id:'a',pig_id:'1',sensor:'itof',decision:{status:'keep'}},{id:'b',pig_id:'1',sensor:'双目',decision:{status:'reject'}},{id:'c',pig_id:'2',sensor:'双目',decision:{status:'unsure'}}]};currentId='a';loadSelection();`);
 assert.equal(run('selectedPigs.size'),2);

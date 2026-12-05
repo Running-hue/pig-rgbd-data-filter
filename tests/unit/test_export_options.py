@@ -7,8 +7,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from app import Review, Workspace, Handler, ThreadingHTTPServer
-from test_review import make_source
+from backend.app import Review, Workspace, Handler, ThreadingHTTPServer
+from tests.unit.test_review import make_source
 
 
 class ExportOptionsTests(unittest.TestCase):
@@ -112,12 +112,15 @@ class ExportOptionsTests(unittest.TestCase):
 
     def test_native_picker_selection_cancel_error_and_busy(self):
         w = Workspace(self.base / 'sessions', self.output, self.source)
-        with patch('app.subprocess.run', return_value=subprocess.CompletedProcess([], 0, json.dumps(str(self.source)), '')) as run:
+        with patch('backend.app.subprocess.run', return_value=subprocess.CompletedProcess([], 0, json.dumps(str(self.source)), '')) as run:
             self.assertEqual(w.pick_directory('source')['path'], str(self.source))
             self.assertIn('folder_picker.py', run.call_args.args[0][1])
-        with patch('app.subprocess.run', return_value=subprocess.CompletedProcess([], 0, 'null', '')):
+            picker = Path(run.call_args.args[0][1])
+            self.assertTrue(picker.is_file())
+            self.assertEqual(picker.parent.name, 'backend')
+        with patch('backend.app.subprocess.run', return_value=subprocess.CompletedProcess([], 0, 'null', '')):
             self.assertIsNone(w.pick_directory('output')['path'])
-        with patch('app.subprocess.run', return_value=subprocess.CompletedProcess([], 1, '', 'Tk error')):
+        with patch('backend.app.subprocess.run', return_value=subprocess.CompletedProcess([], 1, '', 'Tk error')):
             with self.assertRaises(ValueError): w.pick_directory('source')
         w.picker_lock.acquire()
         try:

@@ -5,10 +5,11 @@ import time
 import unittest
 from pathlib import Path
 from urllib.request import urlopen
+from urllib.error import HTTPError
 
 import sys
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import Handler, Review, ThreadingHTTPServer, Workspace
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from backend.app import Handler, Review, ThreadingHTTPServer, Workspace
 
 
 def make_source(root):
@@ -194,6 +195,20 @@ class ReviewTests(unittest.TestCase):
             image = urlopen(url + '/api/image?id=' + next(iter(self.review.captures)) + '&kind=color&dataset='+data['dataset_id'], timeout=3).read()
             self.assertTrue(image.startswith(b'png-color.png'))
             page = urlopen(url + '/', timeout=3).read(); self.assertIn('图片筛选平台'.encode(), page)
+            root = Path(__file__).resolve().parents[2]
+            for route, relative, mime in [
+                ('/', 'index.html', 'text/html'),
+                ('/app.js?v=layout-check', 'js/app.js', 'text/javascript'),
+                ('/style.css?v=layout-check', 'css/style.css', 'text/css'),
+            ]:
+                with self.subTest(route=route), urlopen(url + route, timeout=3) as response:
+                    self.assertEqual(response.headers.get_content_type(), mime)
+                    self.assertEqual(response.read(), (root / 'frontend' / relative).read_bytes())
+            for route in ['/backend/app.py', '/review_state/settings.json', '/../README.md',
+                          '/frontend/../backend/app.py']:
+                with self.subTest(route=route), self.assertRaises(HTTPError) as error:
+                    urlopen(url + route, timeout=3)
+                self.assertEqual(error.exception.code, 404)
         finally: server.shutdown(); server.server_close()
 
     def test_nested_forced_counts_and_fallback_identity(self):
